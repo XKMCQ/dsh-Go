@@ -535,12 +535,26 @@ class A11yKeeperStatus {
 
 /// Snapshot of the native phone-control module (`status` / status events).
 /// Logical interruption only; never an active task or a physical cleanup receipt.
+/// Records of an earlier App process are a hint and never refuse phone calls.
 class PhoneTaskInterruption {
-  const PhoneTaskInterruption({this.state = 'ready', this.count = 0, this.batchToken, this.error});
+  const PhoneTaskInterruption({
+    this.state = 'ready',
+    this.count = 0,
+    this.batchToken,
+    this.error,
+    this.lastTool = '',
+    this.lastDetail = '',
+    this.lastAt,
+  });
   final String state;
   final int count;
   final String? batchToken;
   final String? error;
+
+  /// The newest interrupted task's last action. Records written by 1.9.0 carry only [lastAt].
+  final String lastTool;
+  final String lastDetail;
+  final DateTime? lastAt;
   bool get visible => state != 'ready' || count > 0;
   bool get canAcknowledge => batchToken != null && (state == 'corrupt' || state == 'ready' && count > 0);
 
@@ -566,7 +580,22 @@ class PhoneTaskInterruption {
         (state == 'error' && error != 'loadFailed' && error != 'writeFailed')) {
       return invalid;
     }
-    return PhoneTaskInterruption(state: state, count: count, batchToken: token as String?, error: error as String?);
+    final last = switch (raw['last']) {
+      {'tool': final String tool, 'detail': final String detail, 'at': final int at}
+          // DateTime throws past ±8.64e15 ms; a bad stamp drops only the summary.
+          when state == 'ready' && count > 0 && at > 0 && at <= 8640000000000000 =>
+        (tool, detail, DateTime.fromMillisecondsSinceEpoch(at)),
+      _ => null,
+    };
+    return PhoneTaskInterruption(
+      state: state,
+      count: count,
+      batchToken: token as String?,
+      error: error as String?,
+      lastTool: last?.$1 ?? '',
+      lastDetail: last?.$2 ?? '',
+      lastAt: last?.$3,
+    );
   }
 }
 
@@ -1431,6 +1460,12 @@ class PhoneChannel {
   Future<PhoneSkillListing> listSkills() => _skill('skills.list', PhoneSkillListing.fromMap);
 
   Future<PhoneSkill> getSkill(String name) => _skill('skills.get', PhoneSkill.fromMap, {'name': name});
+
+  Future<PhoneSkillImportPreview> previewSkillImport(String markdown) =>
+      _skill('skills.previewImport', PhoneSkillImportPreview.fromMap, {'markdown': markdown});
+
+  Future<PhoneSkill> importSkillMarkdown(String markdown) =>
+      _skill('skills.importMarkdown', PhoneSkill.fromMap, {'markdown': markdown});
 
   Future<bool> setSkillLearning(bool on) => _skill('skills.setLearn', (reply) => reply['learn'] as bool, {'on': on});
 

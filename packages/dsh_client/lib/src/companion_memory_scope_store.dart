@@ -148,6 +148,66 @@ extension CompanionMemoryScopeStore on CompanionMemoryStore {
     ];
   }
 
+  /// The wording can retire with its source. The provider's physical charge belongs to the original batch.
+  void deferWordingUsage({
+    required String archiveId,
+    required String requestId,
+    required String batchId,
+    required String provider,
+    required String model,
+    required Map<String, Object?> usage,
+    int? observedSentAtMs,
+  }) {
+    _withScreenUsageJournal(create: true, (journal) {
+      journal.execute('''CREATE TABLE IF NOT EXISTS wording_receipts (
+        archive_id TEXT NOT NULL, request_id TEXT NOT NULL, batch_id TEXT NOT NULL, provider TEXT NOT NULL,
+        model TEXT NOT NULL, raw_usage TEXT NOT NULL, sent_at_ms INTEGER, checksum TEXT NOT NULL,
+        PRIMARY KEY(archive_id, request_id))''');
+      final fields = [archiveId, requestId, batchId, provider, model, jsonEncode(usage), observedSentAtMs];
+      journal.execute('INSERT OR IGNORE INTO wording_receipts VALUES(?,?,?,?,?,?,?,?)', [
+        ...fields,
+        _screenUsageChecksum(fields),
+      ]);
+    });
+  }
+
+  void _retryWordingUsage() {
+    _withScreenUsageJournal(create: false, (journal) {
+      if (journal.select("SELECT 1 FROM sqlite_master WHERE name='wording_receipts' AND type='table'").isEmpty) return;
+      final archiveId = archive['id'];
+      for (final entry in _usageReceiptsForArchive(journal, 'wording_receipts', archiveId)) {
+        final receipt = _journalUsage('wording_receipts', entry);
+        if (receipt == null) continue;
+        final usage = receipt.usage, terminal = usage['terminal'] as String;
+        _transaction(() {
+          final rows = _db.select(
+            "SELECT * FROM memory_requests WHERE id=? AND category='followup' AND batch_id=? AND provider=? AND model=?",
+            [entry['request_id'], entry['batch_id'], entry['provider'], entry['model']],
+          );
+          if (rows.isEmpty) return;
+          final row = rows.single;
+          if (row['state'] == 'released' || (row['sent_at_ms'] == null && row['uncertain_at_ms'] == null)) return;
+          if (row['raw_usage'] != null && row['raw_usage'] != entry['raw_usage']) return;
+          final interrupted =
+              row['state'] == 'interrupted' &&
+              (row['terminal'] == 'interrupted' || row['terminal'] == 'dispatch_unknown');
+          if (row['terminal'] != null && row['terminal'] != terminal && !interrupted) return;
+          _recordUsage(row, usage);
+          final sentAt = row['sent_at_ms'] ?? entry['sent_at_ms'];
+          if (sentAt != null && (row['terminal'] == null || interrupted)) {
+            _db.execute("UPDATE memory_requests SET sent_at_ms=?,state='finished',terminal=? WHERE id=?", [
+              sentAt,
+              terminal,
+              row['id'],
+            ]);
+          }
+        });
+        _deleteReplayedReceipt(journal, false, (table: 'wording_receipts', id: entry['request_id'] as String,
+          hostRequest: null, checksum: entry['checksum'] as String));
+      }
+    });
+  }
+
   /// A recent episode or completed-day diary is an optional topic, never an
   /// ask_later invitation. Like the fixed diary layer, use the last two
   /// completed local dates. Nothing is queued or consumed by this read.
@@ -323,8 +383,11 @@ extension CompanionMemoryScopeStore on CompanionMemoryStore {
     return rows.isNotEmpty && _memoryReferencesCurrent(captured['card_id'] as String);
   }
 
+  bool _hasMemoryCharacter(String? characterId) => characterId == null ||
+      _db.select('SELECT 1 FROM memory_characters WHERE id=?', [characterId]).isNotEmpty;
+
   void _checkMemoryCharacter(String? characterId) {
-    if (characterId != null && _db.select('SELECT 1 FROM memory_characters WHERE id=?', [characterId]).isEmpty) {
+    if (!_hasMemoryCharacter(characterId)) {
       throw _conflict;
     }
   }
